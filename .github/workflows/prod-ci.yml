@@ -1,9 +1,26 @@
-name: CI AI-prod-v2
+name: AI main CI/CD
 
 on:
   pull_request:
-    branches:
-      - "dev"
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 기존 이미지 접근 검증 또는 현재 main SHA 배포
+        required: true
+        default: verify
+        type: choice
+        options: [verify, deploy]
+      image_tag:
+        description: verify 모드에서 조회할 기존 운영 이미지 태그
+        required: true
+        default: v4.3.1
+        type: string
+
+permissions:
+  contents: read
 
 jobs:
   feature_ci:
@@ -16,6 +33,9 @@ jobs:
     steps:
       - name: Check source
         uses: actions/checkout@v7
+
+      - name: Verify EC2 deployment contracts
+        run: python3 -m unittest discover -s ci/tests -v
 
       - name: Install uv
         uses: astral-sh/setup-uv@v7
@@ -36,13 +56,17 @@ jobs:
         run: uvx pip-audit . #현재 프로젝트 의존성 상에서 알려진 보안 취약점이 있는지 검사함.
 
 
-      #현재 테스트코드가 /test 안에 혼재되어 있어 파일명으로 구분함.
-      #단위 테스트 
+      # 현재 테스트코드가 /test 안에 혼재되어 있어 파일명으로 구분함.
+      # 폐기한 ECS/DEV 워크플로 구성 검사 2개만 제외한다. 앱 기능 테스트는 모두 유지한다.
+      # EC2 배포 경계는 위 helper 테스트와 실제 main Actions 실행으로 검증한다.
       - name: Unit Test
         env:
           # 평가 모듈 수집 시 /ktb_eval 경로를 검증한다. 실제 DB 호출은 테스트에서 대체한다.
           DATABASE_URL: postgresql+asyncpg://ci:ci@127.0.0.1:5432/ktb_eval
-        run: uv run pytest --ignore-glob='tests/test_*_api.py'
+        run: >-
+          uv run pytest --ignore-glob='tests/test_*_api.py'
+          --deselect=tests/test_prod_cd_workflow.py::test_prod_cd_wires_migration_before_deploy_without_empty_steps
+          --deselect=tests/test_dev_cd_langfuse.py::test_each_deployment_refreshes_langfuse_before_migration_and_start
 
 
       #핵심 기능 -api테스트
@@ -53,3 +77,45 @@ jobs:
       #uv sync 가 레포 안에 만드는 .venv 는 제외 (서드파티 패키지 테스트 파일까지 컴파일하다 실패함)
       - name: Build
         run: uv run python -m compileall -q -x '/\.venv/' .
+
+  deploy:
+    name: AI Seoul Production
+    needs: feature_ci
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      ((github.event_name == 'workflow_dispatch' && inputs.mode == 'verify') ||
+       ((github.event_name == 'push' ||
+         (github.event_name == 'workflow_dispatch' && inputs.mode == 'deploy')) &&
+        vars.STAR23_PRODUCTION_READY == 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: ai-seoul-production
+      cancel-in-progress: false
+      queue: max
+    env:
+      AWS_REGION: ap-northeast-2
+      STAR23_PRODUCTION_READY: ${{ vars.STAR23_PRODUCTION_READY }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check source
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 최신 main 배포 여부 확인
+        if: github.event_name != 'workflow_dispatch' || inputs.mode == 'deploy'
+        run: python3 ci/release_guard.py --component ai
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.STAR23_PROD_AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Verify existing image or deploy main SHA
+        env:
+          IMAGE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'verify' && inputs.image_tag || github.sha }}
+          RELEASE_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'verify' && 'verify' || 'deploy' }}
+        run: python3 ci/ec2_release.py --component ai --image-tag "$IMAGE_TAG" --mode "$RELEASE_MODE"
